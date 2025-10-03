@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VSE Stock Trainer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <!-- Firebase SDKs -->
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
+
+  <!-- TradingView Chart -->
+  <script src="https://s3.tradingview.com/tv.js"></script>
+
+  <style>
+    body { font-family: Arial, sans-serif; background:#111; color:#eee; text-align:center; margin:0; padding:20px; }
+    .card { background:#222; padding:20px; border-radius:12px; box-shadow:0 4px 10px rgba(0,0,0,.5); max-width:500px; margin:20px auto; }
+    input,button { padding:8px; margin:5px; border-radius:6px; border:none; }
+    button { cursor:pointer; background:#0a84ff; color:white; }
+    #portfolioTable { margin:auto; border-collapse:collapse; width:100%; }
+    #portfolioTable th, #portfolioTable td { border:1px solid #444; padding:8px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+  <h1>📈 VSE Stock Trainer</h1>
+
+  <!-- Auth Card -->
+  <div class="card" id="authCard">
+    <h3>Login / Sign up</h3>
+    <input type="email" id="email" placeholder="Email" /><br>
+    <input type="password" id="password" placeholder="Password" /><br>
+    <button id="btnSignup">Sign Up</button>
+    <button id="btnSignin">Sign In</button>
+    <button id="btnSignout" class="hidden">Sign Out</button>
+    <hr>
+    <button id="btnGuest">Continue as Guest</button>
+    <input type="password" id="commonPass" placeholder="Common Password" />
+    <button id="btnCommon">Enter Common Password</button>
+    <p id="authMsg"></p>
+  </div>
+
+  <!-- Portfolio -->
+  <div class="card hidden" id="portfolioCard">
+    <h3>Your Portfolio</h3>
+    <p>Balance: $<span id="balance">0</span></p>
+    <table id="portfolioTable">
+      <thead><tr><th>Symbol</th><th>Shares</th></tr></thead>
+      <tbody id="portfolioBody"></tbody>
+    </table>
+    <hr>
+    <input id="symbol" placeholder="Symbol (AAPL)" />
+    <input id="qty" type="number" placeholder="Qty" />
+    <button id="btnBuy">Buy</button>
+    <button id="btnSell">Sell</button>
+    <p id="tradeMsg"></p>
+  </div>
+
+  <!-- Chart -->
+  <div class="card hidden" id="chartCard">
+    <h3>Stock Chart</h3>
+    <div id="tradingview_chart" style="height:400px;"></div>
+  </div>
+
+  <!-- Admin -->
+  <div class="card hidden" id="adminCard">
+    <h3>Admin Panel</h3>
+    <p>Only visible for admin accounts</p>
+    <h4>Leaderboard</h4>
+    <div id="leaderboard"></div>
+  </div>
+
+<script>
+  // ---------------- Firebase Config ----------------
+  const firebaseConfig = {
+    apiKey: "AIzaSyCtXUm7S3R3BkmP2QuVHaRIIf75aNx_8dM",
+    authDomain: "stock-8c942.firebaseapp.com",
+    projectId: "stock-8c942",
+    storageBucket: "stock-8c942.appspot.com",
+    messagingSenderId: "1081824300529",
+    appId: "1:1081824300529:web:d0346b4ae4fbc5e26d4850"
+  };
+
+  firebase.initializeApp(firebaseConfig);
+  const auth = firebase.auth();
+  const db = firebase.firestore();
+
+  // ---------------- Globals ----------------
+  let currentUser = null;
+  const START_BALANCE = 100000;
+  const COMMON_PASSWORD = "vse2k25";
+  const ADMIN_EMAIL = "admin6@vse.com";
+  const ADMIN_PASSWORD = "adminvse2k25";
+  const FINNHUB_TOKEN = "d3bm7n1r01qqg7bv706gd3bm7n1r01qqg7bv706gd3bm7n"; // replace with yours
+
+  // ---------------- Auth Handlers ----------------
+  document.getElementById('btnSignup').onclick = async () => {
+    const email = emailEl.value, pass = passEl.value;
+    try { await auth.createUserWithEmailAndPassword(email, pass); }
+    catch(e){ setAuthMsg(e.message); }
+  };
+  document.getElementById('btnSignin').onclick = async () => {
+    const email = emailEl.value, pass = passEl.value;
+    try { await auth.signInWithEmailAndPassword(email, pass); }
+    catch(e){ setAuthMsg(e.message); }
+  };
+  document.getElementById('btnSignout').onclick = () => auth.signOut();
+  document.getElementById('btnGuest').onclick = async () => {
+    try { await auth.signInAnonymously(); }
+    catch(e){ setAuthMsg(e.message); }
+  };
+  document.getElementById('btnCommon').onclick = async () => {
+    const pass = document.getElementById('commonPass').value.trim();
+    if (pass !== COMMON_PASSWORD) return setAuthMsg("❌ Wrong common password");
+    try { await auth.signInAnonymously(); setAuthMsg("✅ Signed in with common password"); }
+    catch(e){ setAuthMsg(e.message); }
+  };
+
+  const emailEl = document.getElementById('email');
+  const passEl = document.getElementById('password');
+  const authMsg = document.getElementById('authMsg');
+  function setAuthMsg(msg){ authMsg.textContent = msg; }
+
+  // ---------------- Auth State ----------------
+  auth.onAuthStateChanged(async user => {
+    if (!user) {
+      currentUser = null;
+      document.getElementById('portfolioCard').classList.add('hidden');
+      document.getElementById('adminCard').classList.add('hidden');
+      document.getElementById('chartCard').classList.add('hidden');
+      document.getElementById('btnSignout').classList.add('hidden');
+      return;
+    }
+    currentUser = user;
+    document.getElementById('btnSignout').classList.remove('hidden');
+    setAuthMsg("Signed in as " + (user.email || "Guest"));
+
+    // init user doc
+    const ref = db.collection('users').doc(user.uid);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      await ref.set({ balance: START_BALANCE, portfolio: {} });
+    }
+    watchPortfolio(user.uid);
+
+    // check admin
+    if (user.email === ADMIN_EMAIL) {
+      document.getElementById('adminCard').classList.remove('hidden');
+      loadLeaderboard();
+    } else {
+      document.getElementById('adminCard').classList.add('hidden');
+    }
+  });
+
+  // ---------------- Portfolio ----------------
+  function watchPortfolio(uid) {
+    db.collection('users').doc(uid).onSnapshot(doc => {
+      const data = doc.data();
+      document.getElementById('portfolioCard').classList.remove('hidden');
+      document.getElementById('chartCard').classList.remove('hidden');
+      document.getElementById('balance').textContent = data.balance.toFixed(2);
+      const tbody = document.getElementById('portfolioBody');
+      tbody.innerHTML = "";
+      for (const [sym, qty] of Object.entries(data.portfolio)) {
+        const row = `<tr><td>${sym}</td><td>${qty}</td></tr>`;
+        tbody.innerHTML += row;
+      }
+    });
+  }
+
+  async function getPrice(symbol) {
+    const url = `https://finnhub.io/api/v1/quote?symbol=${symbol}&token=${FINNHUB_TOKEN}`;
+    const r = await fetch(url); const j = await r.json();
+    return j.c || 0;
+  }
+
+  async function trade(action) {
+    const symbol = document.getElementById('symbol').value.toUpperCase();
+    const qty = parseInt(document.getElementById('qty').value);
+    if (!symbol || qty <= 0) return;
+    const price = await getPrice(symbol);
+    if (!price) return setTradeMsg("No price for " + symbol);
+
+    const ref = db.collection('users').doc(currentUser.uid);
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      let bal = snap.data().balance;
+      let port = snap.data().portfolio || {};
+      if (action==="buy") {
+        const cost = price*qty;
+        if (bal<cost) throw "Insufficient balance";
+        bal -= cost; port[symbol]=(port[symbol]||0)+qty;
+      } else {
+        const have = port[symbol]||0;
+        if (have<qty) throw "Not enough shares";
+        port[symbol]=have-qty; if(port[symbol]<=0) delete port[symbol];
+        bal += price*qty;
+      }
+      tx.set(ref,{balance:bal,portfolio:port});
+    });
+    setTradeMsg("✅ " + action.toUpperCase()+" " + qty + " " + symbol + " @"+price);
+
+    // update chart
+    loadChart(symbol);
+  }
+  document.getElementById('btnBuy').onclick=()=>trade("buy");
+  document.getElementById('btnSell').onclick=()=>trade("sell");
+  function setTradeMsg(msg){ document.getElementById('tradeMsg').textContent=msg; }
+
+  // ---------------- Chart ----------------
+  function loadChart(symbol) {
+    new TradingView.widget({
+      container_id: "tradingview_chart",
+      autosize: true,
+      symbol: symbol,
+      interval: "D",
+      timezone: "Etc/UTC",
+      theme: "dark",
+      style: "1",
+      locale: "en",
+    });
+  }
+
+  // ---------------- Leaderboard ----------------
+  async function loadLeaderboard() {
+    const cont=document.getElementById('leaderboard'); cont.innerHTML="";
+    const snaps=await db.collection('users').get();
+    const arr=[];
+    snaps.forEach(doc=>{
+      const d=doc.data();
+      arr.push({id:doc.id, balance:d.balance});
+    });
+    arr.sort((a,b)=>b.balance-a.balance);
+    arr.forEach((u,i)=>{
+      cont.innerHTML+=`<p>${i+1}. <b>${u.id}</b> – $${u.balance.toFixed(2)}</p>`;
+    });
+  }
+</script>
+</body>
+</html>
